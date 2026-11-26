@@ -25,6 +25,13 @@
   .disabled { background: #21262d; color: #8b949e; }
   dialog { background: #161b22; color: #e6edf3; border: 1px solid #30363d; border-radius: 10px; padding: 20px; min-width: 380px; }
   dialog::backdrop { background: rgba(0,0,0,.6); }
+  .banked-trigger, .banked-next { white-space: nowrap; }
+  .banked-next { margin-top: 4px; }
+  #bankedDialog { width: min(440px, calc(100% - 24px)); min-width: 0; }
+  #bankedDialog h2 { margin: 0; }
+  #bankedAccount { overflow-wrap: anywhere; }
+  #bankedDialog form { margin-top: 16px; text-align: right; }
+  .expires-today { color: #e3b341; }
   input, select, textarea { background: #0d1117; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; padding: 8px; width: 100%; font-size: 0.9rem; }
   label { display: block; margin: 12px 0 4px; font-size: 0.8rem; color: #8b949e; }
   .row { display: flex; gap: 8px; align-items: center; }
@@ -203,12 +210,26 @@
   </div>
 </dialog>
 
+<dialog id="bankedDialog" aria-labelledby="bankedTitle">
+  <h2 id="bankedTitle">Banked resets</h2>
+  <p id="bankedAccount" class="muted"></p>
+  <table aria-label="Banked reset expiry times">
+    <thead><tr><th>Resets</th><th>Expires (local time)</th><th>Time left</th></tr></thead>
+    <tbody id="bankedExpiries"></tbody>
+  </table>
+  <form method="dialog"><button autofocus>Close</button></form>
+</dialog>
+
 <script>
 let flowTimer = null;
 let currentFlowId = null;
 let usageOffset = 0;
 let usageGroupOffset = 0;
 let usageLoaded = false;
+const bankedDialog = document.getElementById('bankedDialog');
+bankedDialog.addEventListener('close', () => {
+  document.getElementById(bankedDialog.dataset.trigger)?.focus({ preventScroll: true });
+});
 
 function token() { return localStorage.getItem('underclass_token') || ''; }
 function saveToken() {
@@ -253,6 +274,7 @@ async function loadState() {
     const res = await api('/admin/api/state');
     const data = await res.json();
     const tbody = document.querySelector('#accounts tbody');
+    const focusedBanked = document.activeElement?.closest('.banked-trigger')?.id;
     tbody.innerHTML = '';
     for (const a of data.accounts) {
       const tr = document.createElement('tr');
@@ -262,7 +284,7 @@ async function loadState() {
         <td>${a.inflight}</td><td>${a.sticky_sessions}</td>
         <td>${fmtReset(a.cooling_remaining_ms, a)}</td>
         <td>${a.quota ? formatQuotaLeft(a.quota) : formatQuota(a.observation) + (a.usage ? '<br>' + formatUsage(a.usage) : '')}</td>
-        <td>${a.backend === 'claude' ? '<span title="Claude banked resets are only visible on claude.ai">—</span>' : a.quota ? formatBanked(a.quota) : formatCredits(a.usage)}</td>
+        <td class="banked-cell">${a.backend === 'claude' ? '<span title="Claude banked resets are only visible on claude.ai">—</span>' : '—'}</td>
         <td class="row">
           ${a.status === 'disabled' ? `<button onclick="acct('${a.id}','enable')">Enable</button>` : `<button onclick="acct('${a.id}','disable')">Disable</button>`}
           ${a.status === 'auth_error' ? `<button onclick="acct('${a.id}','enable')">Enable</button><button class="primary" onclick="relogin('${a.id}')">Re-login</button>` : ''}
@@ -270,8 +292,10 @@ async function loadState() {
           ${canUseReset(a) ? `<button onclick="useReset('${a.id}')">Use reset</button>` : ''}
           <button class="danger" onclick="del('${a.id}')">Remove</button>
         </td>`;
+      if (a.backend === 'codex') renderBanked(tr.querySelector('.banked-cell'), a);
       tbody.appendChild(tr);
     }
+    if (focusedBanked) document.getElementById(focusedBanked)?.focus({ preventScroll: true });
     const accountChoices = document.getElementById('usageAccounts');
     accountChoices.innerHTML = '';
     for (const a of data.accounts) accountChoices.appendChild(new Option(a.label + ' (' + a.backend + ')', a.id));
@@ -455,10 +479,65 @@ function formatQuotaLeft(q) {
   return (lines || '<span class="muted">no windows</span>') + checked;
 }
 
-function formatBanked(q) {
-  if (!q.banked_resets) return '—';
-  const exp = (q.credit_expirations || []).filter(Boolean).sort((a, b) => a - b);
-  return `${esc(q.banked_resets)}${exp.length ? '<br><span class="muted">next expires ' + esc(new Date(exp[0]).toLocaleDateString()) + '</span>' : ''}`;
+function renderBanked(cell, account) {
+  const count = account.quota?.banked_resets ?? account.usage?.available_resets;
+  if (!(count > 0)) return;
+  const expiries = (account.quota?.credit_expirations ?? account.usage?.credit_expirations ?? [])
+    .filter(ms => Number.isFinite(ms) && Math.abs(ms) <= 8.64e15)
+    .sort((a, b) => a - b);
+  const label = count + (count === 1 ? ' reset' : ' resets');
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.id = 'banked-' + account.id;
+  trigger.className = 'banked-trigger';
+  trigger.textContent = label + ' ›';
+  trigger.setAttribute('aria-label', 'View expiry times for ' + label + ' on ' + account.label);
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  trigger.addEventListener('click', () => {
+    document.getElementById('bankedTitle').textContent = count + (count === 1 ? ' banked reset' : ' banked resets');
+    document.getElementById('bankedAccount').textContent = account.label + (account.quota?.stale ? ' (stale data)' : '');
+    // shortcut: time left is calculated on open; refresh it if the dialog is used for monitoring.
+    document.getElementById('bankedExpiries').innerHTML = bankedExpiryRows(count, expiries, Date.now());
+    bankedDialog.dataset.trigger = trigger.id;
+    bankedDialog.showModal();
+  });
+  const summary = document.createElement('div');
+  summary.className = 'muted banked-next';
+  const now = new Date();
+  const next = expiries.find(ms => ms > now.getTime());
+  if (next === undefined) {
+    summary.textContent = expiries.length ? 'No future expiry' : 'Expiry unavailable';
+  } else {
+    const date = new Date(next);
+    summary.textContent = 'Next: ' + (date.toDateString() === now.toDateString()
+      ? 'Today' : date.toLocaleDateString([], { month: 'short', day: 'numeric' }));
+  }
+  cell.replaceChildren(trigger, summary);
+}
+
+/**
+ * @cc [owner:edwrdc,label:product] banked-reset-expiry-details
+ * Each reported expiry MUST contribute one reset. Group only identical timestamps and show
+ * any remaining resets as having no reported expiry. Elapsed timestamps MUST NOT show time left.
+ */
+function bankedExpiryRows(count, expiries, now) {
+  const groups = new Map();
+  for (const ms of expiries) groups.set(ms, (groups.get(ms) || 0) + 1);
+  const rows = [];
+  const today = new Date(now).toDateString();
+  for (const [ms, resets] of groups) {
+    const expiry = new Date(ms);
+    const date = expiry.toLocaleString([], {
+      year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+      second: expiry.getSeconds() ? '2-digit' : undefined, timeZoneName: 'short',
+    });
+    const left = ms - now;
+    const sameDay = left > 0 && expiry.toDateString() === today;
+    const remaining = left <= 0 ? 'Expired' : (left < 60000 ? '<1m' : fmtRelative(left)) + ' left';
+    rows.push(`<tr><td>${resets}</td><td>${esc(date)}</td><td${sameDay ? ' class="expires-today"' : ''}>${sameDay ? 'Today · ' : ''}${esc(remaining)}</td></tr>`);
+  }
+  if (count > expiries.length) rows.push(`<tr><td>${count - expiries.length}</td><td>Not reported</td><td>—</td></tr>`);
+  return rows.join('');
 }
 
 function formatUsage(usage) {
@@ -472,12 +551,6 @@ function formatUsage(usage) {
     return `${hours}h: ${Math.max(0, 100 - w.used_percent).toFixed(0)}% left (renews ${reset})`;
   }).join('<br>');
   return `${value || 'no windows'}<br><span class="muted">checked ${new Date(usage.fetched_at_ms).toLocaleTimeString()}</span>`;
-}
-
-function formatCredits(usage) {
-  if (!usage) return '—';
-  const expiries = (usage.credit_expirations || []).filter(Boolean).map(ms => new Date(ms).toLocaleDateString());
-  return `${usage.available_resets} available${expiries.length ? '<br><span class="muted">expires ' + expiries.join(', ') + '</span>' : ''}`;
 }
 
 function snippet(catalog) {
