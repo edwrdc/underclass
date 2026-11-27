@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [0030](0030-opt-in-codex-reset-policy.md)
 
 ## Context
 

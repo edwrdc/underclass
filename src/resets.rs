@@ -1,4 +1,5 @@
 //! Codex usage snapshots and banked reset redemption.
+use crate::config::AutoCodexResets;
 use crate::logging;
 use crate::models::{Account, AccountStatus, BackendId, now_ms};
 use crate::pool::PoolCore;
@@ -159,23 +160,24 @@ pub struct UsageSnapshot {
 /// A blocked Codex account's natural recovery MUST be the latest future reset timestamp among
 /// exhausted quota windows. A missing or non-exhausted window MUST NOT extend that wait.
 pub fn natural_recovery_ms(rate_limit: &RateLimit, now: i64) -> Option<i64> {
-    if rate_limit.allowed != Some(false) || rate_limit.limit_reached == Some(false) {
-        return None;
-    }
+    exhausted_windows(rate_limit, now)
+        .map(|(_, deadline)| deadline)
+        .max()
+}
+
+fn exhausted_windows(rate_limit: &RateLimit, now: i64) -> impl Iterator<Item = (&Window, i64)> {
+    let blocked = rate_limit.allowed == Some(false) && rate_limit.limit_reached != Some(false);
     [
         rate_limit.primary_window.as_ref(),
         rate_limit.secondary_window.as_ref(),
     ]
     .into_iter()
     .flatten()
-    .filter(|window| window.used_percent >= 99.0)
-    .filter_map(|window| {
-        window
-            .reset_at
-            .and_then(|seconds| seconds.checked_mul(1000))
+    .filter(move |window| blocked && window.used_percent >= 99.0)
+    .filter_map(move |window| {
+        let deadline = window.reset_at?.checked_mul(1000)?;
+        (deadline > now).then_some((window, deadline))
     })
-    .filter(|deadline| *deadline > now)
-    .max()
 }
 
 /// @cc [owner:ghuntley,label:pool] monotonic-cooling-deadline
@@ -267,7 +269,7 @@ fn cool_until_if_later(
 pub struct ResetManager {
     client: reqwest::Client,
     base_url: String,
-    enabled: bool,
+    policy: AutoCodexResets,
     snapshots: Mutex<HashMap<String, UsageSnapshot>>,
     /// The last raw upstream bodies per account, for diagnostics.
     pub raw: crate::quota::RawPayloads,
@@ -276,11 +278,11 @@ pub struct ResetManager {
 }
 
 impl ResetManager {
-    pub fn new(client: reqwest::Client, base_url: String, enabled: bool) -> Self {
+    pub fn new(client: reqwest::Client, base_url: String, policy: AutoCodexResets) -> Self {
         Self {
             client,
             base_url: base_url.trim_end_matches('/').to_string(),
-            enabled,
+            policy,
             snapshots: Mutex::new(HashMap::new()),
             raw: Default::default(),
             last_check_ms: Mutex::new(0),
@@ -472,9 +474,12 @@ impl ResetManager {
             .code)
     }
 
-    /// @cc [owner:ghuntley,label:pool] reset-only-on-live-codex-outage
+    /// @cc [owner:edwrdc,label:pool] reset-only-on-live-codex-outage
     /// Redemption MUST occur only for a live request when no enabled Codex account is healthy,
     /// and MUST consume at most one credit per attempt across the entire Codex pool.
+    /// Manual mode MUST NOT attempt automatic redemption. A duration-specific policy MUST NOT
+    /// redeem unless fresh account-wide usage reports an exhausted window with that exact duration
+    /// and a future reset deadline. The policy MUST NOT narrow the windows used to rank candidates.
     pub async fn maybe_reset(
         &self,
         pool: &Arc<Mutex<PoolCore>>,
@@ -482,7 +487,13 @@ impl ResetManager {
         tokens: &TokenManager,
         request_id: &str,
     ) -> bool {
-        if !self.enabled || !codex_pool_blocked(pool, now_ms()) {
+        let required_seconds = match self.policy {
+            AutoCodexResets::Manual => return false,
+            AutoCodexResets::Any => None,
+            AutoCodexResets::FiveHour => Some(5 * 60 * 60),
+            AutoCodexResets::Weekly => Some(7 * 24 * 60 * 60),
+        };
+        if !codex_pool_blocked(pool, now_ms()) {
             return false;
         }
         let _guard = self.lock.lock().await;
@@ -556,10 +567,10 @@ impl ResetManager {
                 );
                 return true;
             }
-            let Some(recovery_ms) = usage
+            let Some((limit, recovery_ms)) = usage
                 .rate_limit
                 .as_ref()
-                .and_then(|r| natural_recovery_ms(r, now))
+                .and_then(|r| natural_recovery_ms(r, now).map(|deadline| (r, deadline)))
             else {
                 logging::log_reset_account(
                     request_id,
@@ -570,6 +581,19 @@ impl ResetManager {
                 );
                 continue;
             };
+            if let Some(seconds) = required_seconds
+                && !exhausted_windows(limit, now)
+                    .any(|(window, _)| window.limit_window_seconds == Some(seconds))
+            {
+                logging::log_reset_account(
+                    request_id,
+                    &account.id,
+                    &account.label,
+                    "window_policy_mismatch",
+                    recovery_ms.saturating_sub(now),
+                );
+                continue;
+            }
             if usage.available_resets == 0 && store.reset_attempt(&account.id).is_none() {
                 continue;
             }
@@ -890,6 +914,7 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         allowed: AtomicBool,
+        weekly_available: AtomicBool,
         has_credit: AtomicBool,
         fail_once: AtomicBool,
         consumes: AtomicUsize,
@@ -904,7 +929,7 @@ mod tests {
                 "allowed": allowed,
                 "limit_reached": !allowed,
                 "primary_window": {"used_percent": if allowed { 0 } else { 100 }, "reset_at": now_ms() / 1000 + 3600, "limit_window_seconds": 18000},
-                "secondary_window": {"used_percent": if allowed { 0 } else { 100 }, "reset_at": now_ms() / 1000 + 6 * 86400, "limit_window_seconds": 604800}
+                "secondary_window": {"used_percent": if allowed || state.weekly_available.load(Ordering::SeqCst) { 0 } else { 100 }, "reset_at": now_ms() / 1000 + 6 * 86400, "limit_window_seconds": 604800}
             },
             "rate_limit_reset_credits": {"available_count": if allowed || !state.has_credit.load(Ordering::SeqCst) { 0 } else { 1 }}
         }))
@@ -973,7 +998,7 @@ mod tests {
         let pool = Arc::new(Mutex::new(PoolCore::new(&store, test_surfaces())));
         let client = reqwest::Client::new();
         let tokens = TokenManager::new(store.clone(), client.clone());
-        let manager = ResetManager::new(client, base, true);
+        let manager = ResetManager::new(client, base, AutoCodexResets::Manual);
         manager.poll_account(&account, &tokens, &pool, &store).await;
         let extended = pool.lock().unwrap().account(&account.id).unwrap().reset_at;
         assert!(extended > now_ms() + 5 * 86_400_000);
@@ -1026,6 +1051,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn automatic_reset_requires_an_exhausted_window_matching_policy() {
+        for (policy, weekly_available, redeems) in [
+            (AutoCodexResets::Manual, false, false),
+            (AutoCodexResets::Weekly, true, false),
+            (AutoCodexResets::Weekly, false, true),
+            (AutoCodexResets::FiveHour, true, true),
+        ] {
+            let mock = Arc::new(MockState::default());
+            mock.weekly_available
+                .store(weekly_available, Ordering::SeqCst);
+            mock.has_credit.store(true, Ordering::SeqCst);
+            let (base, server) = mock_server(mock.clone()).await;
+            let store = Arc::new(Store::in_memory().unwrap());
+            let account = cooling_account("account-1");
+            store.upsert_account(&account);
+            let pool = Arc::new(Mutex::new(PoolCore::new(&store, test_surfaces())));
+            let client = reqwest::Client::new();
+            let tokens = TokenManager::new(store.clone(), client.clone());
+            let manager = ResetManager::new(client, base, policy);
+            assert_eq!(
+                manager.maybe_reset(&pool, &store, &tokens, "request").await,
+                redeems
+            );
+            assert_eq!(mock.consumes.load(Ordering::SeqCst), usize::from(redeems));
+            assert!(store.reset_attempt(&account.id).is_none());
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn manual_reset_refuses_allowed_account_unless_forced() {
         let mock = Arc::new(MockState::default());
         mock.allowed.store(true, Ordering::SeqCst);
@@ -1038,7 +1093,7 @@ mod tests {
         let client = reqwest::Client::new();
         let tokens = TokenManager::new(store.clone(), client.clone());
         // Disabled automatic redemption must not gate the operator path.
-        let manager = ResetManager::new(client, base, false);
+        let manager = ResetManager::new(client, base, AutoCodexResets::Manual);
 
         let refused = manager
             .manual_reset(&account, &tokens, &pool, &store, false)
@@ -1086,7 +1141,7 @@ mod tests {
         let pool = Arc::new(Mutex::new(PoolCore::new(&store, test_surfaces())));
         let client = reqwest::Client::new();
         let tokens = TokenManager::new(store.clone(), client.clone());
-        let manager = ResetManager::new(client, base, true);
+        let manager = ResetManager::new(client, base, AutoCodexResets::Any);
 
         let outcome = manager
             .manual_reset(&account, &tokens, &pool, &store, false)
@@ -1206,7 +1261,7 @@ mod tests {
         let pool = Arc::new(Mutex::new(PoolCore::new(&store, test_surfaces())));
         let client = reqwest::Client::new();
         let tokens = TokenManager::new(store.clone(), client.clone());
-        let manager = ResetManager::new(client, base.clone(), true);
+        let manager = ResetManager::new(client, base.clone(), AutoCodexResets::Any);
         let (first, second) = tokio::join!(
             manager.maybe_reset(&pool, &store, &tokens, "request-1"),
             manager.maybe_reset(&pool, &store, &tokens, "request-2")
@@ -1234,14 +1289,15 @@ mod tests {
             AccountStatus::Cooling,
             now_ms() + 3_600_000,
         );
-        let failed = ResetManager::new(reqwest::Client::new(), base.clone(), true);
+        let failed = ResetManager::new(reqwest::Client::new(), base.clone(), AutoCodexResets::Any);
         assert!(
             !failed
                 .maybe_reset(&pool, &store, &tokens, "failed-request")
                 .await
         );
         assert!(store.reset_attempt("account-1").is_some());
-        let restarted = ResetManager::new(reqwest::Client::new(), base.clone(), true);
+        let restarted =
+            ResetManager::new(reqwest::Client::new(), base.clone(), AutoCodexResets::Any);
         assert!(
             restarted
                 .maybe_reset(&pool, &store, &tokens, "retry-request")
@@ -1265,7 +1321,7 @@ mod tests {
             AccountStatus::Cooling,
             now_ms() + 3_600_000,
         );
-        let no_credit = ResetManager::new(reqwest::Client::new(), base, true);
+        let no_credit = ResetManager::new(reqwest::Client::new(), base, AutoCodexResets::Any);
         assert!(
             !no_credit
                 .maybe_reset(&pool, &store, &tokens, "no-credit-request")

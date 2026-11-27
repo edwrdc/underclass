@@ -455,7 +455,7 @@ async fn spawn_app(
         resets: Arc::new(underclass::resets::ResetManager::new(
             reqwest::Client::new(),
             "http://127.0.0.1:1".to_string(),
-            false,
+            underclass::config::AutoCodexResets::Manual,
         )),
         stream_usage_unsupported: Mutex::new(Default::default()),
         observations: Mutex::new(Default::default()),
