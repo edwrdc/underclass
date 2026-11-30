@@ -473,11 +473,12 @@ mod tests {
         let surfaces = backends
             .iter()
             .map(|(backend, _, _)| {
-                let surface = match backend {
-                    BackendId::Claude => Surface::Anthropic,
-                    _ => Surface::OpenAI,
+                let surfaces = match backend {
+                    BackendId::Claude => vec![Surface::Anthropic],
+                    BackendId::Codex => vec![Surface::OpenAI, Surface::ResponsesLite],
+                    BackendId::Copilot => vec![Surface::OpenAI],
                 };
-                (*backend, vec![surface])
+                (*backend, surfaces)
             })
             .collect();
         let mut core = PoolCore::new(&store, surfaces);
@@ -659,6 +660,35 @@ mod tests {
                 .unwrap();
             assert_eq!(selection.backend, BackendId::Claude);
         }
+    }
+
+    #[test]
+    fn responses_lite_only_selects_codex() {
+        let mut core = core_with(&[
+            (BackendId::Codex, &["gpt-5.6-sol"], &["codex-a"]),
+            (
+                BackendId::Copilot,
+                &["gpt-5.6-sol", "gpt-4.1"],
+                &["copilot-a"],
+            ),
+        ]);
+        for key in ["k1", "k2", "k3", "k4"] {
+            let selection = core
+                .select(0, Some(key), "gpt-5.6-sol", Surface::ResponsesLite)
+                .unwrap();
+            assert_eq!(selection.backend, BackendId::Codex);
+        }
+        // A model only Copilot lists still falls back to Codex on this surface.
+        let fallback = core
+            .select(0, None, "gpt-4.1", Surface::ResponsesLite)
+            .unwrap();
+        assert_eq!(fallback.backend, BackendId::Codex);
+        // With Codex exhausted, the surface is saturated even though Copilot is healthy.
+        core.report("codex-a", Outcome::QuotaExhausted { until_ms: 10_000 });
+        assert!(matches!(
+            core.select(0, None, "gpt-5.6-sol", Surface::ResponsesLite),
+            Err(SelectError::Saturated { until_ms: 10_000 })
+        ));
     }
 
     #[test]

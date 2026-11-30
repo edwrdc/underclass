@@ -17,7 +17,10 @@ use underclass::usage::{StreamEnd, TokenCounts, UsageDialect, UsageTap};
 /// The surfaces the property tests route over: the OpenAI-shaped ones.
 fn openai_surfaces() -> HashMap<BackendId, Vec<Surface>> {
     HashMap::from([
-        (BackendId::Codex, vec![Surface::OpenAI]),
+        (
+            BackendId::Codex,
+            vec![Surface::OpenAI, Surface::ResponsesLite],
+        ),
         (BackendId::Copilot, vec![Surface::OpenAI]),
         (BackendId::Claude, vec![Surface::Anthropic]),
     ])
@@ -1073,6 +1076,52 @@ fn test_surface_partition_never_crosses_protocols(tc: TestCase) {
             BackendId::Claude,
             "an Anthropic-shaped request must not select an OpenAI account"
         );
+    }
+}
+
+/// A Responses Lite request only ever lands on a Codex account, whatever the catalogs, sticky
+/// keys, and Codex health look like.
+#[hegel::test]
+fn test_responses_lite_selects_only_codex(tc: TestCase) {
+    let codex_count: usize = tc.draw(gs::integers::<usize>().min_value(0).max_value(4));
+    let copilot_count: usize = tc.draw(gs::integers::<usize>().min_value(1).max_value(4));
+    let codex_lists_model: bool = tc.draw(gs::booleans());
+    let codex_cooling: bool = tc.draw(gs::booleans());
+    let keys: Vec<Option<String>> = tc.draw(
+        gs::vecs(gs::optional(gs::sampled_from(vec![
+            "k1".to_string(),
+            "k2".to_string(),
+            "k3".to_string(),
+        ])))
+        .min_size(1)
+        .max_size(8),
+    );
+    let store = Store::in_memory().unwrap();
+    let mut core = PoolCore::new(&store, openai_surfaces());
+    let codex_models = if codex_lists_model {
+        vec!["gpt-5.6-sol".to_string()]
+    } else {
+        vec![]
+    };
+    core.set_catalog(BackendId::Codex, codex_models);
+    core.set_catalog(BackendId::Copilot, vec!["gpt-5.6-sol".into()]);
+    for i in 0..codex_count {
+        let id = format!("codex-{i}");
+        core.insert_account(account(&id, BackendId::Codex));
+        if codex_cooling {
+            core.report(&id, Outcome::QuotaExhausted { until_ms: 1_000 });
+        }
+    }
+    for i in 0..copilot_count {
+        core.insert_account(account(&format!("copilot-{i}"), BackendId::Copilot));
+    }
+    for key in &keys {
+        // Plain requests may bind a key to Copilot; Lite requests must still avoid it.
+        let _ = core.select(0, key.as_deref(), "gpt-5.6-sol", Surface::OpenAI);
+        if let Ok(selection) = core.select(0, key.as_deref(), "gpt-5.6-sol", Surface::ResponsesLite)
+        {
+            assert_eq!(selection.backend, BackendId::Codex);
+        }
     }
 }
 

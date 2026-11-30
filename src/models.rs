@@ -50,6 +50,9 @@ pub fn normalize_model_name(model: &str) -> String {
 pub enum Surface {
     /// OpenAI-shaped: `/v1/responses`, `/v1/chat/completions`.
     OpenAI,
+    /// OpenAI-shaped request carrying `x-openai-internal-codex-responses-lite`: Codex's internal
+    /// Responses Lite body layout, which only the Codex backend understands.
+    ResponsesLite,
     /// Anthropic Messages API: `/v1/messages`, `/v1/messages/count_tokens`.
     Anthropic,
 }

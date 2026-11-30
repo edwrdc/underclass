@@ -302,7 +302,10 @@ impl Backend for CodexBackend {
     }
 
     fn surfaces(&self) -> &'static [crate::models::Surface] {
-        &[crate::models::Surface::OpenAI]
+        &[
+            crate::models::Surface::OpenAI,
+            crate::models::Surface::ResponsesLite,
+        ]
     }
 
     fn default_cooldown_ms(&self) -> i64 {

@@ -342,7 +342,20 @@ enum Attempt {
 /// been excluded for a pre-output overload or body error, a failed selection MUST return the
 /// retained fallback response instead, without a reset attempt.
 pub async fn infer(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    run(state, req, Surface::OpenAI).await
+    let surface = openai_surface(req.headers());
+    run(state, req, surface).await
+}
+
+/// @cc [owner:edwrdc,label:proxy] responses-lite-surface
+/// An OpenAI-shaped request carrying an `x-openai-internal-codex-responses-lite` header MUST
+/// route on `Surface::ResponsesLite`; every other OpenAI-shaped request MUST route on
+/// `Surface::OpenAI`.
+fn openai_surface(headers: &HeaderMap) -> Surface {
+    if headers.contains_key("x-openai-internal-codex-responses-lite") {
+        Surface::ResponsesLite
+    } else {
+        Surface::OpenAI
+    }
 }
 
 /// The Anthropic Messages API surface. Only official Claude Code clients are admitted.
@@ -395,7 +408,7 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
             .path_and_query()
             .map(|value| value.as_str().to_string())
             .unwrap_or_else(|| path.clone()),
-        Surface::OpenAI => path.clone(),
+        Surface::OpenAI | Surface::ResponsesLite => path.clone(),
     };
     let client_headers = req.headers().clone();
     let session_header = client_headers
@@ -449,7 +462,9 @@ async fn run(state: Arc<AppState>, req: Request, surface: Surface) -> Response {
     );
     let sticky = match surface {
         Surface::Anthropic => crate::claude::sticky_key(&client_headers, &body),
-        Surface::OpenAI => extract_sticky_key(&body, session_header.as_deref()),
+        Surface::OpenAI | Surface::ResponsesLite => {
+            extract_sticky_key(&body, session_header.as_deref())
+        }
     };
 
     state
@@ -1317,6 +1332,17 @@ pub async fn models(State(state): State<Arc<AppState>>) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn responses_lite_header_selects_its_surface() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(openai_surface(&headers), Surface::OpenAI);
+        headers.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        assert_eq!(openai_surface(&headers), Surface::ResponsesLite);
+    }
 
     #[test]
     fn sticky_key_from_body_cache_key() {
